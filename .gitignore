@@ -1,0 +1,14 @@
+node_modules/
+.env
+.env.*
+!.env.example
+*.sqlite*
+*.db
+*.db-*
+*.log
+data/
+~backups/
+__pycache__/
+.DS_Store
+steam.json
+retroachievements.json
