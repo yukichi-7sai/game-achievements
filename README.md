@@ -109,4 +109,4 @@ npm test
 
 ## ライセンス
 
-このリポジトリは公開準備中のため、ライセンスの選定は正式公開前に行います。
+Game Achievements は [MIT License](LICENSE) で配布します。
