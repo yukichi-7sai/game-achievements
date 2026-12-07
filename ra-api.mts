@@ -178,7 +178,7 @@ export class RAApi {
             body.length === 1 &&
             ['User has no leaderboards on this game', 'Game has no leaderboards'].includes(body[0])
           )
-            return { Count: 0, Total: 0, Results: [] };
+            throw new RAError(body[0] === 'Game has no leaderboards' ? 'game_has_no_leaderboards' : 'user_has_no_leaderboard_entries');
         }
         if (r.status === 401 && method === 'GetUserProfile') this.stopped = 'http_401';
         throw new RAError('http_' + r.status);
@@ -209,7 +209,15 @@ export class RAApi {
       seen = new Set<number>();
     let total: number | undefined;
     do {
-      const p = page.parse(await this.get(method, { ...params, c: 500, o: all.length }));
+      let raw;
+      try {
+        raw = await this.get(method, { ...params, c: 500, o: all.length });
+      } catch (error) {
+        if (all.length && error instanceof RAError && ['game_has_no_leaderboards','user_has_no_leaderboard_entries'].includes(error.message))
+          throw new RAError('incomplete_response');
+        throw error;
+      }
+      const p = page.parse(raw);
       complete(p.Count === p.Results.length && (total === undefined || total === p.Total));
       total = p.Total;
       for (const raw of p.Results) {
@@ -328,8 +336,16 @@ export class RAApi {
     };
   }
   async boards(gameId: number) {
-    const rows = await this.pages('GetUserGameLeaderboards', board, (x) => x.board_id, { i: gameId });
-    complete(rows.every((r) => !r.user_ulid || r.user_ulid === this.user));
-    return rows.map(({ user_ulid: _, ...r }) => r);
+    try {
+      const rows = await this.pages('GetUserGameLeaderboards', board, (x) => x.board_id, { i: gameId });
+      complete(rows.every((r) => !r.user_ulid || r.user_ulid === this.user));
+      return { leaderboards_available: rows.length > 0 ? true : null, items: rows.map(({ user_ulid: _, ...r }) => r) };
+    } catch (error) {
+      if (error instanceof RAError && error.message === 'game_has_no_leaderboards')
+        return { leaderboards_available: false, items: [] };
+      if (error instanceof RAError && error.message === 'user_has_no_leaderboard_entries')
+        return { leaderboards_available: true, items: [] };
+      throw error;
+    }
   }
 }

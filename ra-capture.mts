@@ -4,6 +4,7 @@ import { withCollectorLock } from './capture.mts';
 import { RAApi, RAError, reason } from './ra-api.mts';
 import {
   findAccount,
+  leaderboardData,
   observe,
   openRA,
   part,
@@ -103,20 +104,10 @@ export async function collectRA(db: DB, api: Source, alias: string, kind: RunKin
   const played: Row[] = recent.status === 'fresh' ? recent.data : [];
   const roster = new Map<number, Row>();
   for (const g of [...observedGames, ...played]) roster.set(g.game_id, { ...roster.get(g.game_id), ...g });
-  const firstRoster =
-    games.status === 'fresh' &&
-    recent.status === 'fresh' &&
-    !db
-      .prepare(
-        `SELECT 1 FROM snapshots s JOIN parts g ON s.id=g.snapshot_id AND g.section='games' AND g.status='fresh'
-    JOIN parts r ON s.id=r.snapshot_id AND r.section='recent' AND r.status='fresh' WHERE s.account=? AND s.id<? AND s.status IN ('complete','partial') LIMIT 1`,
-      )
-      .get(account, id);
   const queue = db.prepare(
     'INSERT OR IGNORE INTO leaderboard_events(account,game_id,kind,earned_at,first_snapshot) VALUES (?,?,?,?,?)',
   );
   transaction(db, () => {
-    if (firstRoster) for (const gid of roster.keys()) queue.run(account!, gid, 'baseline', '', id);
     for (const g of observedGames) {
       if (awardKinds.has(g.highest_award) && g.award_at)
         queue.run(account!, g.game_id, g.highest_award, g.award_at, id);
@@ -127,12 +118,13 @@ export async function collectRA(db: DB, api: Source, alias: string, kind: RunKin
         if (type) queue.run(account!, a.data, type, a.earned_at, id);
       }
   });
-  for (const gid of db
-    .prepare('SELECT DISTINCT game_id FROM leaderboard_events WHERE account=? AND checked_observation IS NULL')
-    .all(account)) {
-    const gameId = Number(gid.game_id);
-    if (!roster.has(gameId)) roster.set(gameId, { game_id: gameId });
-  }
+  const eligible = new Set<number>(observedGames.filter(g => awardKinds.has(g.highest_award)).map(g=>Number(g.game_id)));
+  for (const row of db.prepare("SELECT DISTINCT game_id FROM leaderboard_events WHERE account=? AND kind<>'baseline'").all(account))
+    eligible.add(Number(row.game_id));
+  const pendingDetails = new Set(db.prepare("SELECT DISTINCT game_id FROM leaderboard_events WHERE account=? AND kind<>'baseline' AND checked_observation IS NULL").all(account).map(r=>Number(r.game_id)));
+  const observedRoster = new Set(roster.keys());
+  for (const gid of eligible)
+    if (!roster.has(gid)) roster.set(gid, { game_id: gid });
   for (const [gid, g] of roster) {
     const saved = prior('game_detail', gid);
     const marker = JSON.stringify([
@@ -144,35 +136,33 @@ export async function collectRA(db: DB, api: Source, alias: string, kind: RunKin
       g.highest_award ?? null,
       g.award_at ?? null,
     ]);
-    if (!part(db, id, 'game_detail', gid)) {
+    if (!part(db, id, 'game_detail', gid) && (observedRoster.has(gid) || pendingDetails.has(gid))) {
       if (saved && saved.marker === marker && Date.parse(started) - Date.parse(saved.observed_at) < 30 * 86400000)
         reference(db, id, 'game_detail', gid, 'cached', 'activity_unchanged', saved.id);
       else await record('game_detail', gid, () => api.detail(gid), marker);
     }
     if (part(db, id, 'leaderboards', gid)) continue;
-    const pending = db
-      .prepare(
-        'SELECT kind,earned_at FROM leaderboard_events WHERE account=? AND game_id=? AND checked_observation IS NULL ORDER BY earned_at,kind',
-      )
-      .all(account, gid);
-    if (pending.length) {
-      const why = pending.some((p) => p.kind === 'baseline') ? 'baseline' : 'milestone';
-      await record(
-        'leaderboards',
-        gid,
-        () => api.boards(gid),
-        JSON.stringify(pending),
-        why,
-        (oid) => {
-          db.prepare(
-            'UPDATE leaderboard_events SET checked_observation=? WHERE account=? AND game_id=? AND checked_observation IS NULL',
-          ).run(oid, account!, gid);
-        },
-      );
-    } else {
-      const savedBoard = prior('leaderboards', gid);
-      reference(db, id, 'leaderboards', gid, 'cached', 'no_new_milestone', savedBoard?.id ?? null);
+    const savedBoard = prior('leaderboards', gid);
+    const savedData = leaderboardData(savedBoard ? JSON.parse(savedBoard.payload) : null);
+    if (!eligible.has(gid)) {
+      reference(db, id, 'leaderboards', gid, 'cached', 'not_beaten', savedBoard?.id ?? null);
+      continue;
     }
+    const pending = db
+      .prepare("SELECT kind,earned_at FROM leaderboard_events WHERE account=? AND game_id=? AND kind<>'baseline' AND checked_observation IS NULL ORDER BY earned_at,kind")
+      .all(account, gid);
+    // A game confirmed to have no boards is skipped, with a monthly recheck
+    // or a new completion milestone so newly created boards are discoverable.
+    const noBoardsFresh = savedData.leaderboards_available === false && savedBoard &&
+      Date.parse(started) - Date.parse(savedBoard.observed_at) < 30 * 86400000;
+    if (!pending.length && noBoardsFresh) {
+      reference(db, id, 'leaderboards', gid, 'cached', 'game_has_no_leaderboards', savedBoard.id);
+      continue;
+    }
+    await record('leaderboards', gid, () => api.boards(gid), JSON.stringify(pending),
+      pending.length ? 'milestone' : 'daily_beaten', (oid) => {
+        db.prepare("UPDATE leaderboard_events SET checked_observation=? WHERE account=? AND game_id=? AND kind<>'baseline' AND checked_observation IS NULL").run(oid, account!, gid);
+      });
   }
   // A temporarily missing roster (or a removed title) does not erase the last measured rank.
   db.prepare(

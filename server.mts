@@ -47,7 +47,7 @@ function createServer() {
     'ra_summary',
     {
       description:
-        'Read the saved RetroAchievements profile and exact JST day/week/month/year differences. Includes played games, points, unique and hardcore unlocks, awards, Want to Play, and last-observed leaderboard ranks. Rank checks run on baseline and new completion milestones; report observed_at for ranks.',
+        'Read the saved RetroAchievements profile and exact JST day/week/month/year differences. Includes played games, points, unique and hardcore unlocks, awards, Want to Play, and last-observed leaderboard ranks. Beaten games are checked daily; games confirmed to have no leaderboards are skipped until a milestone or monthly recheck. Report observed_at for ranks.',
       inputSchema: { snapshot_id: id.optional(), as_of: z.iso.datetime({ offset: true }).optional() },
       annotations: readOnly,
     },

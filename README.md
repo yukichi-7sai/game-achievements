@@ -62,6 +62,8 @@ npm start
 
 RAのサイト全体順位は毎日 `API_GetUserSummary` の `Rank`・`TotalRanked` を1回取得し、`ra_summary.current.site_rank` および `ra_details(section="profile")` で参照できます。上位率は順位 ÷ 対象者数 × 100、順位差は現在値 − 比較値（負なら順位上昇）です。未ランク・過去の未取得・取得失敗は不明値として扱い、観測日時を確認してください。
 
+個別作品のLeaderboardsはBeaten（Mastered/Completedを含む）の作品のみ日次確認します。ランキング自体がない作品は新しい達成・30日後まで再照会しません。ランキングが存在して本人の記録が0件の場合とは区別します。`ra_details(section="leaderboard_checks")` の `leaderboards_available` が true/false/null（不明）、`entries_at_last_check` が登録記録数です。旧保存回の空リストは存在不明、過去の順位は観測時刻付きで保持されます。
+
 過去の保存回は `snapshot_id`、日付時刻から選ぶ場合はサマリーツールの `as_of` を使用します。明細は `next_cursor` を使ってページ送りできます。
 
 ### Tailscale で接続する（例: Muse）

@@ -13,10 +13,12 @@ function setup() {
     ordinary = false,
     failBoard = false,
     failLists = false,
-    failRank = false;
+    failRank = false,
+    boardAvailability: boolean | null = true,
+    hasEntries = true;
   let checks = 0,
     details = 0;
-  const when = () => `2026-04-${String(day).padStart(2, '0')}T00:00:00.000Z`;
+  const when = () => new Date(Date.UTC(2026, 3, day)).toISOString();
   const source = {
     user: 'player',
     profile: async () => ({
@@ -90,7 +92,7 @@ function setup() {
     boards: async () => {
       checks++;
       if (failBoard) throw new RAError('rate_limited');
-      return [
+      return {leaderboards_available: boardAvailability, items: boardAvailability !== false && hasEntries ? [
         {
           board_id: 9,
           title: 'Fast',
@@ -98,7 +100,7 @@ function setup() {
           score: cleared ? 60 : 80,
           formatted_score: cleared ? '1:00' : '1:20',
         },
-      ];
+      ] : []};
     },
   } as unknown as RAApi;
   async function run(d: number, kind: 'baseline' | 'daily' = 'daily') {
@@ -126,6 +128,7 @@ function setup() {
     master() {
       mastered = true;
     },
+    boardState(available: boolean | null, entries: boolean) { boardAvailability = available; hasEntries = entries; },
     failRank(v: boolean) {
       failRank = v;
     },
@@ -137,94 +140,85 @@ function setup() {
     },
   };
 }
-test('baseline, daily cache, ordinary play, new clear and mastery; ranks carry their measured date', async () => {
+test('unbeaten games skip boards; new clear, daily checks and mastery preserve measured date', async () => {
   const x = setup();
   try {
     const a = await x.run(1, 'baseline');
-    assert.equal(x.checks, 1);
+    assert.equal(x.checks, 0);
     await x.run(2);
-    assert.equal(x.checks, 1);
+    assert.equal(x.checks, 0);
     assert.equal(x.details, 1);
     x.play();
     await x.run(3);
-    assert.equal(x.checks, 1);
+    assert.equal(x.checks, 0);
     assert.equal(x.details, 2);
-    const stale = raDetails(x.db, account, { section: 'leaderboards', game_id: 8 }).items[0];
-    assert.equal(stale.rank, 3);
-    assert.equal(stale.check_status, 'last_known');
-    assert.equal(stale.source_snapshot_id, a);
+    assert.equal(raDetails(x.db, account, { section: 'leaderboard_checks', game_id: 8 }).items[0].check_reason, 'not_beaten');
     x.clear();
     const b = await x.run(4);
-    assert.equal(x.checks, 2);
-    assert.equal(
-      raDetails(x.db, account, { section: 'leaderboard_checks', snapshot_id: b }).items[0].last_check_triggers
-        .length,
-      1,
-    );
-    const compare = raDetails(x.db, account, { section: 'leaderboards', snapshot_id: b, compare_to: a }).items[0];
-    assert.equal(compare.before.rank, 3);
-    assert.equal(compare.after.rank, 1);
-    assert.equal(compare.compared_two_checks, true);
+    assert.equal(x.checks, 1);
     const summary = raSummary(x.db, account, { snapshot_id: b });
     assert.equal(summary.comparisons.day.deltas.new_milestone_count, 1);
-    assert.equal(summary.current.leaderboards.checked_games, 1);
     const [result] = summary.current.leaderboards.milestone_results;
     assert.equal(result.ranked_entries, 1);
     assert.equal(result.best_entries[0].rank, 1);
-    assert.equal(result.best_entries[0].formatted_score, '1:00');
     assert.equal(result.status, 'checked_this_snapshot');
-    assert.equal(summary.comparisons.week.deltas, null);
-    await x.run(5);
+    const c = await x.run(5);
     assert.equal(x.checks, 2);
     assert.deepEqual(raSummary(x.db, account).current.leaderboards.milestone_results, []);
+    const comparison = raDetails(x.db, account, {section:'leaderboards',snapshot_id:c,compare_to:b,changes_only:false});
+    assert.equal(comparison.items[0].compared_two_checks, true);
     x.master();
     await x.run(7);
     assert.equal(x.checks, 3);
     const paged = raDetails(x.db, account, { section: 'achievements', snapshot_id: a, limit: 1 });
     assert.ok(paged.next_cursor);
     assert.equal(raDetails(x.db, account, { section: 'achievements', cursor: paged.next_cursor }).snapshot_id, a);
-    assert.equal(
-      raDetails(x.db, account, { section: 'awards', cursor: paged.next_cursor }).status,
-      'invalid_cursor',
-    );
+    assert.equal(raDetails(x.db, account, { section: 'awards', cursor: paged.next_cursor }).status, 'invalid_cursor');
     assert.equal(raSnapshot(x.db, 'another', a), undefined);
-  } finally {
-    x.db.close();
-  }
+  } finally { x.db.close(); }
 });
-test('a failed event check keeps the last-known observation, retries once and does not poll thereafter', async () => {
+test('confirmed absent boards skip daily; no personal entries stay eligible; mastery rechecks', async () => {
   const x = setup();
   try {
-    const seed = await x.run(1, 'baseline');
     x.clear();
-    x.failBoard(true);
+    x.boardState(false,false);
     await x.run(4);
-    const stale = raDetails(x.db, account, { section: 'leaderboards' }).items[0];
-    assert.equal(stale.check_status, 'check_failed');
-    const [failed] = raSummary(x.db, account).current.leaderboards.milestone_results;
-    assert.equal(failed.status, 'check_failed');
-    assert.equal(failed.ranked_entries, null);
-    assert.equal(failed.best_entries, null);
-    assert.equal(stale.source_snapshot_id, seed);
-    assert.equal(
-      raDetails(x.db, account, { section: 'leaderboards', compare_to: seed }).status,
-      'comparison_unavailable',
-    );
-    x.failBoard(false);
+    assert.equal(x.checks,1);
+    assert.equal(raDetails(x.db,account,{section:'leaderboard_checks'}).items[0].leaderboards_available,false);
     await x.run(5);
-    assert.equal(x.checks, 3);
+    assert.equal(x.checks,1);
+    assert.equal(raDetails(x.db,account,{section:'leaderboard_checks'}).items[0].check_reason,'game_has_no_leaderboards');
+    x.master();
+    x.boardState(true,false);
+    await x.run(7);
+    assert.equal(x.checks,2);
+    const check = raDetails(x.db,account,{section:'leaderboard_checks'}).items[0];
+    assert.equal(check.leaderboards_available,true);
+    assert.equal(check.entries_at_last_check,0);
+    await x.run(8);
+    assert.equal(x.checks,3);
+  } finally { x.db.close(); }
+});
+test('failure keeps last-known observation and daily beaten checks retry', async () => {
+  const x=setup();
+  try {
+    x.clear();
+    const seed=await x.run(4);
+    x.failBoard(true);
+    await x.run(5);
+    const stale=raDetails(x.db,account,{section:'leaderboards'}).items[0];
+    assert.equal(stale.check_status,'check_failed');
+    assert.equal(stale.source_snapshot_id,seed);
+    assert.equal(raDetails(x.db,account,{section:'leaderboards',compare_to:seed}).status,'comparison_unavailable');
+    x.failBoard(false);
     await x.run(6);
-    assert.equal(x.checks, 3);
+    assert.equal(x.checks,3);
     x.failLists(true);
     await x.run(7);
-    const s = raSummary(x.db, account);
-    assert.equal(s.current.unique_unlocks, null);
-    assert.equal(s.current.leaderboards.first_places_at_last_checks, 1);
-    assert.equal(raDetails(x.db, account, { section: 'leaderboards' }).items[0].check_status, 'last_known');
-    assert.equal(x.checks, 3);
-  } finally {
-    x.db.close();
-  }
+    assert.equal(x.checks,4);
+    assert.equal(raSummary(x.db,account).current.unique_unlocks,null);
+    assert.equal(raDetails(x.db,account,{section:'leaderboards'}).items[0].check_status,'checked_this_snapshot');
+  } finally { x.db.close(); }
 });
 test('official unranked 422 is an observed empty list; invalid input, identity and 429 are not zero', async () => {
   const db = openRA(':memory:'),
@@ -241,9 +235,9 @@ test('official unranked 422 is an observed empty list; invalid input, identity a
   }
   try {
     mock(422, ['Game has no leaderboards']);
-    assert.deepEqual(await api.boards(8), []);
+    assert.deepEqual(await api.boards(8), {leaderboards_available:false,items:[]});
     mock(422, ['User has no leaderboards on this game']);
-    assert.deepEqual(await api.boards(8), []);
+    assert.deepEqual(await api.boards(8), {leaderboards_available:true,items:[]});
     mock(422, ['Invalid parameter']);
     await assert.rejects(api.boards(8), /http_422/);
     mock(200, { Count: 1, Total: 2, Results: [] });
@@ -327,4 +321,24 @@ test('site rank API requests only summary metadata and validates identity and nu
     globalThis.fetch=orig;
     db.close();
   }
+});
+
+test('legacy zero entries remain unknown and are rechecked; monthly no-board refresh works', async () => {
+  const t=setup();
+  try {
+    t.clear();
+    t.boardState(false,false);
+    const old=await t.run(4);
+    t.db.prepare("UPDATE observations SET payload='[]' WHERE snapshot_id=? AND section='leaderboards'").run(old);
+    assert.equal(raDetails(t.db,account,{section:'leaderboard_checks',snapshot_id:old}).items[0].leaderboards_available,null);
+    await t.run(5);
+    assert.equal(t.checks,2);
+    await t.run(34);
+    assert.equal(t.checks,2);
+    await t.run(35);
+    assert.equal(t.checks,3);
+    const current=raDetails(t.db,account,{section:'leaderboard_checks'}).items[0];
+    assert.equal(current.leaderboards_available,false);
+    assert.equal(current.check_status,'checked_this_snapshot');
+  } finally { t.db.close(); }
 });

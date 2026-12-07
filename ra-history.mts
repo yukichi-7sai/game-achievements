@@ -117,3 +117,10 @@ export function observe(
   reference(db, id, section, gameId, 'fresh', reason, oid);
   return oid;
 }
+
+// Legacy arrays did not distinguish a game without boards from a player without scores.
+export function leaderboardData(data: any): { leaderboards_available: boolean | null; items: Row[] | null } {
+  if (Array.isArray(data)) return { leaderboards_available: data.length ? true : null, items: data };
+  if (data && Array.isArray(data.items)) return { leaderboards_available: typeof data.leaderboards_available === 'boolean' ? data.leaderboards_available : null, items: data.items };
+  return { leaderboards_available: null, items: null };
+}

@@ -1,5 +1,5 @@
 import { targetDates, toMeta, type DB, type Row } from './history.mts';
-import { part, publishedRA, raSnapshot } from './ra-history.mts';
+import { leaderboardData, part, publishedRA, raSnapshot } from './ra-history.mts';
 
 export const raSections = [
   'profile',
@@ -88,6 +88,7 @@ function load(db: DB, snap: Row, onlyGame?: number) {
             : source.data === null
               ? 'never_checked'
               : 'last_known';
+      const data = leaderboardData(source.data);
       const meta = {
         game_id: gid,
         game: name,
@@ -110,11 +111,12 @@ function load(db: DB, snap: Row, onlyGame?: number) {
       }
       rows.leaderboard_checks.set(String(gid), {
         ...meta,
-        entries_at_last_check: source.data?.length ?? null,
+        leaderboards_available: data.leaderboards_available,
+        entries_at_last_check: data.items?.length ?? null,
         last_check_triggers: events,
         attempted_triggers: attempted,
       });
-      for (const b of source.data ?? []) rows.leaderboards.set(gid + '/' + b.board_id, { ...meta, ...b });
+      for (const b of data.items ?? []) rows.leaderboards.set(gid + '/' + b.board_id, { ...meta, ...b });
     }
   }
   const events = db
@@ -144,7 +146,7 @@ function load(db: DB, snap: Row, onlyGame?: number) {
   health.leaderboards = {
     status: !failedBoards.length && progressOK && awards !== null ? 'ok' : 'partial',
     failed_games: failedBoards,
-    scope: 'last observation per game; baseline and milestone checks only',
+    scope: 'beaten games checked daily; confirmed no-leaderboard games are skipped until a milestone or monthly recheck; legacy observations retained',
   };
   health.leaderboard_checks = health.leaderboards;
   health.milestones = {
@@ -180,6 +182,7 @@ function boardSnapshot(v: View) {
         triggers: c.attempted_triggers,
         status: c.check_status,
         reason: c.check_reason,
+        leaderboards_available: checked ? c.leaderboards_available : null,
         ranked_entries: checked ? c.entries_at_last_check : null,
         observed_at: checked ? c.observed_at : null,
         best_entries: checked
@@ -197,8 +200,12 @@ function boardSnapshot(v: View) {
       };
     }),
     checked_games: checks.filter((c) => c.check_status === 'checked_this_snapshot').length,
+    games_with_no_leaderboards: checks.filter(c => c.leaderboards_available === false).length,
+    games_with_leaderboards_but_no_entries: checks.filter(c => c.leaderboards_available === true && c.entries_at_last_check === 0).length,
+    daily_checked_games: checks.filter(c => c.check_status === 'checked_this_snapshot' && c.check_reason === 'daily_beaten').length,
     games_with_failed_checks: checks.filter((c) => c.check_status === 'check_failed').length,
-    never_checked_games: checks.filter((c) => c.observed_at === null).length,
+    not_beaten_games: checks.filter(c => c.check_reason === 'not_beaten').length,
+    never_checked_games: checks.filter((c) => c.observed_at === null && c.check_reason !== 'not_beaten').length,
     entries_at_last_checks: checks.some((c) => c.observed_at) ? boards.length : null,
     first_places_at_last_checks: checks.some((c) => c.observed_at)
       ? boards.filter((b) => b.rank === 1).length
