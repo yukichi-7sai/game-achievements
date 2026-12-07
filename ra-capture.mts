@@ -15,7 +15,7 @@ import {
   reference,
 } from './ra-history.mts';
 
-type Source = Pick<RAApi, 'user' | 'profile' | 'games' | 'recent' | 'awards' | 'want' | 'detail' | 'boards'>;
+type Source = Pick<RAApi, 'user' | 'profile' | 'siteRank' | 'games' | 'recent' | 'awards' | 'want' | 'detail' | 'boards'>;
 type RunKind = 'baseline' | 'daily';
 const awardKinds = new Set(['beaten-softcore', 'beaten-hardcore', 'completed', 'mastered']);
 function awardKind(a: Row) {
@@ -181,6 +181,8 @@ export async function collectRA(db: DB, api: Source, alias: string, kind: RunKin
     FROM observations o JOIN snapshots s ON o.snapshot_id=s.id WHERE o.section='leaderboards' AND s.account=?
     AND s.id<? AND s.status IN ('complete','partial') GROUP BY o.game_id`,
   ).run(id, account, id);
+  // Global rank is a distinct daily observation; its failure must not discard profile progress.
+  await record('site_rank', 0, () => api.siteRank());
   const states = db.prepare('SELECT section,status FROM parts WHERE snapshot_id=?').all(id);
   const status = states.every((s) => s.status !== 'unavailable')
     ? 'complete'

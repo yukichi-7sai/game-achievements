@@ -27,7 +27,9 @@ function load(db: DB, snap: Row, onlyGame?: number) {
     };
     return p?.status === 'fresh' ? p.data : null;
   };
-  const profile = available('profile'),
+  const profileBase = available('profile'),
+    rank = available('site_rank'),
+    profile = profileBase ? { ...profileBase, site_rank: rank?.site_rank ?? null, total_ranked: rank?.total_ranked ?? null, site_rank_percent: rank?.site_rank_percent ?? null, site_rank_observed_at: health.site_rank.observed_at } : null,
     wishlist = available('want_to_play'),
     awards = available('awards');
   const games = available('games'),
@@ -153,6 +155,7 @@ function load(db: DB, snap: Row, onlyGame?: number) {
     rows,
     health,
     profile,
+    rank,
     awardTotals: awards ? Object.fromEntries(Object.entries(awards).filter(([key]) => key !== 'items')) : null,
     listedGames: games as Row[] | null,
     wantCount: wishlist?.length ?? null,
@@ -223,6 +226,7 @@ function metrics(v: View) {
   const games = v.listedGames;
   return {
     profile: v.profile,
+    site_rank: v.rank ? { ...v.rank, observed_at: v.health.site_rank.observed_at } : null,
     played_games: usable(v, 'games') ? v.rows.games.size : null,
     progress_games: games?.length ?? null,
     unique_unlocks: games?.reduce((n, g) => n + g.unlocked, 0) ?? null,
@@ -241,6 +245,7 @@ function metrics(v: View) {
 }
 const provenance = new Set([
   'observed_at',
+  'site_rank_observed_at',
   'source_snapshot_id',
   'check_status',
   'check_reason',
@@ -354,6 +359,9 @@ function delta(a: View, b: View, snap: Row, old: Row) {
         })
       : null;
   return {
+    site_rank: typeof a.rank?.site_rank === 'number' && typeof b.rank?.site_rank === 'number' ? a.rank.site_rank - b.rank.site_rank : null,
+    total_ranked: typeof a.rank?.total_ranked === 'number' && typeof b.rank?.total_ranked === 'number' ? a.rank.total_ranked - b.rank.total_ranked : null,
+    site_rank_percent: typeof a.rank?.site_rank_percent === 'number' && typeof b.rank?.site_rank_percent === 'number' ? a.rank.site_rank_percent - b.rank.site_rank_percent : null,
     hardcore_points: a.profile && b.profile ? a.profile.hardcore_points - b.profile.hardcore_points : null,
     casual_points: a.profile && b.profile ? a.profile.casual_points - b.profile.casual_points : null,
     games: membership('games'),

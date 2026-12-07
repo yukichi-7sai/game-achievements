@@ -60,6 +60,8 @@ npm start
 | `ra_summary` | RetroAchievements の最新スナップショット・差分・集計 |
 | `ra_details` | RetroAchievements のゲーム、実績、Awards、ランキング等の明細・差分 |
 
+RAのサイト全体順位は毎日 `API_GetUserSummary` の `Rank`・`TotalRanked` を1回取得し、`ra_summary.current.site_rank` および `ra_details(section="profile")` で参照できます。上位率は順位 ÷ 対象者数 × 100、順位差は現在値 − 比較値（負なら順位上昇）です。未ランク・過去の未取得・取得失敗は不明値として扱い、観測日時を確認してください。
+
 過去の保存回は `snapshot_id`、日付時刻から選ぶ場合はサマリーツールの `as_of` を使用します。明細は `next_cursor` を使ってページ送りできます。
 
 ### Tailscale で接続する（例: Muse）

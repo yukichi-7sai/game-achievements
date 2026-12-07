@@ -240,6 +240,21 @@ export class RAApi {
       retro_points: p.TotalTruePoints,
     };
   }
+  async siteRank() {
+    const p = z
+      .object({
+        ULID: z.string().regex(/^[A-Z0-9]{26}$/i),
+        Rank: id.nullable(),
+        TotalRanked: n,
+      })
+      .parse(await this.get('GetUserSummary', { g: 0, a: 0 }));
+    complete(p.ULID === this.user && (p.Rank === null || p.Rank <= p.TotalRanked));
+    return {
+      site_rank: p.Rank,
+      total_ranked: p.TotalRanked,
+      site_rank_percent: p.Rank !== null && p.TotalRanked > 0 ? 100 * p.Rank / p.TotalRanked : null,
+    };
+  }
   games() {
     return this.pages('GetUserCompletionProgress', game, (x) => x.game_id);
   }

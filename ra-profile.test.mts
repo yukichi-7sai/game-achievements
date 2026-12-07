@@ -12,7 +12,8 @@ function setup() {
     mastered = false,
     ordinary = false,
     failBoard = false,
-    failLists = false;
+    failLists = false,
+    failRank = false;
   let checks = 0,
     details = 0;
   const when = () => `2026-04-${String(day).padStart(2, '0')}T00:00:00.000Z`;
@@ -25,6 +26,10 @@ function setup() {
       casual_points: 8,
       retro_points: 21,
     }),
+    siteRank: async () => {
+      if (failRank) throw new RAError('http_503');
+      return { site_rank: 100 - day, total_ranked: 1000, site_rank_percent: (100 - day) / 10 };
+    },
     games: async () => {
       if (failLists) throw new RAError('rate_limited');
       return [
@@ -120,6 +125,9 @@ function setup() {
     },
     master() {
       mastered = true;
+    },
+    failRank(v: boolean) {
+      failRank = v;
     },
     failBoard(v: boolean) {
       failBoard = v;
@@ -264,6 +272,59 @@ test('RA as_of selects the latest published finish and breaks ties by ID within 
     assert.equal(raSnapshot(db, account, undefined, at(3))!.id, 3);
     assert.equal(raSnapshot(db, account, undefined, at(0)), undefined);
   } finally {
+    db.close();
+  }
+});
+
+test('daily site rank, comparison and unavailable observations are distinct', async () => {
+  const t = setup();
+  const older = await t.run(1);
+  // Emulate a pre-feature historical record without rank data.
+  t.db.prepare("DELETE FROM parts WHERE snapshot_id=? AND section='site_rank'").run(older);
+  t.db.prepare("DELETE FROM observations WHERE snapshot_id=? AND section='site_rank'").run(older);
+  const day2 = await t.run(2);
+  const before = raSummary(t.db, account, { snapshot_id: day2 });
+  assert.equal(before.current.profile.site_rank, 98);
+  assert.equal(before.current.site_rank.total_ranked, 1000);
+  assert.equal(before.comparisons.day.deltas.site_rank, null);
+  assert.equal(raDetails(t.db, account, {section:'profile',snapshot_id:day2}).items[0].site_rank, 98);
+  await t.run(3);
+  const day3 = raSummary(t.db, account);
+  assert.equal(day3.comparisons.day.deltas.site_rank, -1);
+  assert.equal(day3.comparisons.day.deltas.total_ranked, 0);
+  t.failRank(true);
+  await t.run(4);
+  const day4 = raSummary(t.db, account);
+  assert.equal(day4.current.site_rank, null);
+  assert.equal(day4.current.profile.hardcore_points, 15);
+  assert.equal(day4.coverage.site_rank.status, 'unavailable');
+  assert.equal(day4.comparisons.day.deltas.site_rank, null);
+  t.db.close();
+});
+test('site rank API requests only summary metadata and validates identity and nullable rank', async () => {
+  const db = openRA(':memory:'), orig = globalThis.fetch;
+  const api = new RAApi(db, { username: account, key: 'fixture' });
+  function mock(body: unknown) {
+    db.prepare('UPDATE request_state SET next_at=NULL').run();
+    globalThis.fetch = async (input) => {
+      const url = new URL(String(input));
+      assert.equal(url.pathname, '/API/API_GetUserSummary.php');
+      assert.equal(url.searchParams.get('g'), '0');
+      assert.equal(url.searchParams.get('a'), '0');
+      return Response.json(body);
+    };
+  }
+  try {
+    mock({ ULID: account, Rank: 10, TotalRanked: 200 });
+    assert.deepEqual(await api.siteRank(), { site_rank: 10, total_ranked: 200, site_rank_percent: 5 });
+    mock({ ULID: account, Rank: null, TotalRanked: 200 });
+    assert.equal((await api.siteRank()).site_rank_percent, null);
+    mock({ ULID: account, Rank: 201, TotalRanked: 200 });
+    await assert.rejects(api.siteRank(), /incomplete_response/);
+    mock({ ULID: '00000000000000000000000000', Rank: 10, TotalRanked: 200 });
+    await assert.rejects(api.siteRank(), /incomplete_response/);
+  } finally {
+    globalThis.fetch=orig;
     db.close();
   }
 });
