@@ -1,3 +1,4 @@
+import { achievementRows as allApps } from './steam-storage.mts';
 import { artworkFields, items, published, targetDates, toMeta, type DB, type Row } from './history.mts';
 
 export const detailSections = [
@@ -19,31 +20,18 @@ const percent = (n: number, d: number) => (d ? Math.round((10000 * n) / d) / 100
 const round = (n: number) => Math.round(n * 100) / 100;
 const publicGroup = (g: Row) => g.ispublic !== false && !g.developeronly;
 const keyFor = (app: number, id: string | number) => app + '/' + id;
-function allApps(db: DB, id: number, appid?: number): Row[] {
-  const sql = `
-    SELECT a.*,d.schema_hash,d.achievements,d.groups_json,i.icons,
-           r.percentages AS global_rates,r.observed_at AS global_rates_observed_at
-      FROM achievement_games a LEFT JOIN achievement_definitions d ON d.id=a.definition_id
-      LEFT JOIN achievement_icons i ON i.definition_id=a.definition_id AND i.snapshot_id<=a.snapshot_id
-      LEFT JOIN achievement_global_rates r ON r.appid=a.appid AND r.snapshot_id=(
-        SELECT MAX(snapshot_id) FROM achievement_global_rates
-         WHERE appid=a.appid AND snapshot_id<=a.snapshot_id AND percentages IS NOT NULL
-      )
-     WHERE a.snapshot_id=?`;
-  return appid === undefined ? db.prepare(sql).all(id) : db.prepare(sql + ' AND a.appid=?').all(id, appid);
-}
 function decodeGame(row: Row) {
-  const defs: Row[] = JSON.parse(row.achievements ?? '[]'),
-    groups: Row[] = JSON.parse(row.groups_json ?? '[]');
+  const defs: Row[] = row.achievements,
+    groups: Row[] = row.groups;
   const progress: Map<number, Row> = new Map(
-    JSON.parse(row.user_achievements ?? '[]').map((a: Row) => [a.internal_key, a]),
+    row.user_achievements.map((a: Row) => [a.internal_key, a]),
   );
   const groupProgress: Map<number, Row> = new Map(
-    JSON.parse(row.user_groups ?? '[]').map((g: Row) => [g.groupid, g]),
+    row.user_groups.map((g: Row) => [g.groupid, g]),
   );
   const visible = new Set(groups.filter(publicGroup).map((g) => g.groupid));
-  const icons: Record<string, Row> = JSON.parse(row.icons ?? '{}');
-  const rates: Record<string, number> = JSON.parse(row.global_rates ?? '{}');
+  const icons: Record<string, Row> = row.icons;
+  const rates: Record<string, number> = row.global_rates;
   const achievements = defs
     .filter((a) => !groups.length || visible.has(a.groupid))
     .map((a) => {
@@ -143,8 +131,8 @@ function view(db: DB, snapshot: Row, appid?: number): View {
       if (section === 'games' || section === 'wishlist') {
         const meta = catalog.get(row.appid);
         row.name = row.name ?? title(row.appid);
-        row.franchises = meta ? JSON.parse(meta.franchises) : null;
-        row.tags = meta ? JSON.parse(meta.tags) : null;
+        row.franchises = meta?.franchises ?? null;
+        row.tags = meta?.tags ?? null;
         row.catalog_checked_at = meta?.checked_at ?? null;
         for (const [, field] of artworkFields) row[field] = meta?.[field] ?? null;
         if (section === 'games') {
@@ -432,7 +420,25 @@ const methods = {
   complete_game:
     'Local all-active-achievements calculation, including visible DLC. Complete sets use the Steam user-group flag, independently of achievement totals.',
 };
-export function summary(db: DB, account: string, options: { snapshot_id?: number; as_of?: string } = {}) {
+// An MCP response may combine several snapshots and the latest catalog. Pin a single
+// SQLite read transaction so a concurrent collector cannot mix old and new metadata.
+function consistentRead<T>(db: DB, read: () => T): T {
+  if (db.isTransaction) return read();
+  db.exec('BEGIN DEFERRED');
+  try {
+    const value = read();
+    db.exec('COMMIT');
+    return value;
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+}
+type SummaryOptions = { snapshot_id?: number; as_of?: string };
+export function summary(db: DB, account: string, options: SummaryOptions = {}) {
+  return consistentRead(db, () => summaryView(db, account, options));
+}
+function summaryView(db: DB, account: string, options: SummaryOptions) {
   const latest = toMeta(
     db.prepare('SELECT * FROM snapshots WHERE steamid=? ORDER BY id DESC LIMIT 1').get(account),
   );
@@ -514,6 +520,9 @@ type DetailResult = {
   next_cursor?: string | null;
 };
 export function details(db: DB, account: string, q: Query): DetailResult {
+  return consistentRead(db, () => detailsView(db, account, q));
+}
+function detailsView(db: DB, account: string, q: Query): DetailResult {
   let offset = 0;
   if (q.cursor) {
     try {

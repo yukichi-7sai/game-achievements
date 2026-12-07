@@ -1,3 +1,4 @@
+import { readCatalog, readDefinition, storeDefinition, storeIcons, storePlayer, storeRates } from './steam-storage.mts';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import {
@@ -81,20 +82,12 @@ async function captureCatalog(db: DB, id: number, steam: Steam) {
     mark(db, id, 'catalog', missing('lists_unavailable'));
     return;
   }
-  const cache = db.prepare(
-    'SELECT * FROM catalog_details WHERE appid=? ORDER BY checked_at DESC,snapshot_id DESC LIMIT 1',
-  );
-  const catalog = new Map<number, Row>(),
-    previous = new Map<number, Row>(),
-    todo: number[] = [];
+  const previous = new Map(readCatalog(db).map((row) => [Number(row.appid), row]));
+  const catalog = new Map<number, Row>(), dirty = new Set<number>(), todo: number[] = [];
   const cutoff = backDate(now(), 30);
   for (const appid of ids) {
-    const old = cache.get(appid);
-    if (old) {
-      const { snapshot_id: _, ...row } = old;
-      previous.set(appid, row);
-      if (String(row.checked_at) >= cutoff) catalog.set(appid, row);
-    }
+    const old=previous.get(appid);
+    if (old && String(old.checked_at) >= cutoff) catalog.set(appid, old);
     if (!catalog.get(appid)?.artwork_checked) todo.push(appid);
   }
   let tags = new Map<number, string>(),
@@ -109,6 +102,7 @@ async function captureCatalog(db: DB, id: number, steam: Steam) {
   for (let start = 0; start < todo.length; start += 40) {
     try {
       for (const row of await steam.catalog(todo.slice(start, start + 40), tags)) {
+        dirty.add(row.appid);
         const old = previous.get(row.appid);
         catalog.set(row.appid, {
           ...row,
@@ -125,13 +119,14 @@ async function captureCatalog(db: DB, id: number, steam: Steam) {
     try {
       row.logo_url = await steam.logo(row.appid);
       row.logo_checked_at = now();
+      dirty.add(row.appid);
     } catch (error) {
       const logoFailure = failure(error);
       if (['rate_limited', 'service_unavailable', 'http_401', 'http_403'].includes(logoFailure)) break;
     }
   }
   transaction(db, () => {
-    putCatalog(db, id, [...catalog.values()]);
+    putCatalog(db, id, [...dirty].map((appid) => catalog.get(appid)!));
     mark(db, id, 'catalog', coverage(ids.length, catalog.size, reason ?? 'store_metadata_unavailable'));
   });
 }
@@ -162,12 +157,8 @@ async function collectGame(db: DB, id: number, steam: Steam, game: Row) {
     .prepare('SELECT * FROM achievement_definitions WHERE appid=? AND schema_hash=?')
     .get(appid, String(user.schema_hash));
   if (old) {
-    const stored = {
-      schema_hash: user.schema_hash,
-      achievements: JSON.parse(String(old.achievements)),
-      groups: JSON.parse(String(old.groups_json)),
-    };
-    if (!db.prepare('SELECT 1 FROM achievement_icons WHERE definition_id=?').get(old.id) && !defs) {
+    const stored = readDefinition(db, Number(old.id), user.schema_hash);
+    if (!db.prepare('SELECT 1 FROM achievement_icon_checks WHERE definition_id=?').get(old.id) && !defs) {
       try {
         defs = await definitions();
       } catch (error) {
@@ -176,7 +167,7 @@ async function collectGame(db: DB, id: number, steam: Steam, game: Row) {
     }
     if (defs?.schema_hash !== user.schema_hash) defs = undefined;
     matchProgress(stored, user);
-    if (defs) recordDefinitionMetadata(db, id, appid, Number(old.id), defs);
+    if (defs) { const fresh = defs; transaction(db, () => recordDefinitionMetadata(db, id, appid, Number(old.id), fresh)); }
     defs = stored;
   } else if (defs === undefined || defs?.schema_hash !== user.schema_hash) {
     defs = await definitions();
@@ -185,15 +176,12 @@ async function collectGame(db: DB, id: number, steam: Steam, game: Row) {
   matchProgress(defs, user);
   let definitionId = old?.id;
   if (definitionId === undefined) {
-    definitionId = db
-      .prepare('INSERT INTO achievement_definitions(appid,schema_hash,achievements,groups_json) VALUES (?,?,?,?)')
-      .run(
-        appid,
-        String(defs.schema_hash),
-        JSON.stringify(defs.achievements.map(({ icon, icon_gray, player_percent_unlocked, ...base }) => base)),
-        JSON.stringify(defs.groups),
-      ).lastInsertRowid;
-    recordDefinitionMetadata(db, id, appid, Number(definitionId), defs);
+    const definition = defs;
+    definitionId = transaction(db, () => {
+      const actual = storeDefinition(db, appid, String(definition.schema_hash), definition.achievements, definition.groups);
+      recordDefinitionMetadata(db, id, appid, actual, definition);
+      return actual;
+    });
   }
   const groupIds = new Set(user.groups.map((g) => g.groupid));
   const setsKnown =
@@ -214,15 +202,8 @@ function recordDefinitionMetadata(
     if (icon_url || icon_gray_url) icons[name] = { icon_url, icon_gray_url };
     if (achievement.player_percent_unlocked !== undefined) percentages[name] = achievement.player_percent_unlocked;
   }
-  transaction(db, () => {
-    db.prepare('INSERT OR IGNORE INTO achievement_icons VALUES (?,?,?)').run(
-      definitionId, id, JSON.stringify(icons),
-    );
-    if (Object.keys(percentages).length)
-      db.prepare("INSERT OR IGNORE INTO achievement_global_rates VALUES (?,?,?,?,NULL,'definitions')").run(
-        id, appid, now(), JSON.stringify(percentages),
-      );
-  });
+  storeIcons(db, definitionId, id, icons);
+  if (Object.keys(percentages).length) storeRates(db, id, appid, now(), 'definitions', percentages, null);
 }
 
 async function captureAchievements(db: DB, id: number, steam: Steam) {
@@ -237,23 +218,18 @@ async function captureAchievements(db: DB, id: number, steam: Steam) {
   // Per-game checkpoints keep a long capture resumable without repeating successful requests.
   const games = items(db, id, 'games').sort((a, b) => b.minutes - a.minutes || a.appid - b.appid);
   const exists = db.prepare('SELECT 1 FROM achievement_games WHERE snapshot_id=? AND appid=?');
-  const insert = db.prepare('INSERT INTO achievement_games VALUES (?,?,?,?,?,?,?,?)');
+  const insert = db.prepare('INSERT INTO achievement_games VALUES (?,?,?,?,?,?,?)');
   for (const game of games) {
     if (exists.get(id, game.appid)) continue;
     try {
       const data = await collectGame(db, id, steam, game);
-      insert.run(
-        id,
-        game.appid,
-        data ? 'ok' : 'no_schema',
-        data && !data.setsKnown ? 'set_state_missing' : null,
-        data?.definitionId ?? null,
-        data ? JSON.stringify(data.user.achievements) : null,
-        data ? JSON.stringify(data.user.groups) : null,
-        now(),
-      );
+      transaction(db, () => {
+        const def = data ? Number(data.definitionId) : null;
+        const rev = data ? storePlayer(db, def!, data.user) : null;
+        insert.run(id, game.appid, data ? 'ok' : 'no_schema', data && !data.setsKnown ? 'set_state_missing' : null, def, rev, now());
+      });
     } catch (error) {
-      insert.run(id, game.appid, 'unavailable', failure(error), null, null, null, now());
+      insert.run(id, game.appid, 'unavailable', failure(error), null, null, now());
     }
   }
   const states = db.prepare('SELECT status,reason FROM achievement_games WHERE snapshot_id=?').all(id);
@@ -272,19 +248,17 @@ async function refreshGlobalRates(db: DB, id: number, steam: Steam, snapshot: Ro
   ).get(snapshot.steamid, id);
   const since = Math.floor(Date.parse(String(previous?.finished_at ?? backDate(snapshot.started_at, 1))) / 1000);
   const games = db.prepare(
-    `SELECT a.appid, a.user_achievements, g.minutes, g.playtime_2weeks_minutes, r.observed_at, r.reason
+    `SELECT a.appid, g.minutes, g.playtime_2weeks_minutes, r.observed_at, r.reason,
+              EXISTS(SELECT 1 FROM player_achievements m JOIN player_achievement_values v
+                ON v.definition_id=m.definition_id AND v.internal_key=m.internal_key AND v.revision=m.value_revision
+               WHERE m.definition_id=a.definition_id AND m.revision=a.revision AND v.unlocked=1 AND v.unlock_time>=?) AS newUnlock
        FROM achievement_games a JOIN games g USING(snapshot_id,appid)
        LEFT JOIN achievement_global_rates r ON r.appid=a.appid AND r.snapshot_id=(
          SELECT MAX(snapshot_id) FROM achievement_global_rates WHERE appid=a.appid AND snapshot_id<=a.snapshot_id
        )
       WHERE a.snapshot_id=? AND a.status='ok' AND (r.snapshot_id IS NULL OR r.snapshot_id<a.snapshot_id)`,
-  ).all(id);
-  const eligible = games.map((row) => ({
-    ...row,
-    newUnlock: JSON.parse(String(row.user_achievements)).some(
-      (achievement: Row) => achievement.unlocked && achievement.unlock_time >= since,
-    ),
-  })).filter((row) => !row.observed_at ||
+  ).all(since,id);
+  const eligible = games.filter((row) => !row.observed_at ||
     String(row.observed_at) <= backDate(snapshot.started_at, row.reason ? 3 : row.newUnlock ? 7 : 30),
   );
   eligible.sort((a, b) =>
@@ -296,16 +270,13 @@ async function refreshGlobalRates(db: DB, id: number, steam: Steam, snapshot: Ro
   const remaining = 12 - Number(db.prepare(
     "SELECT COUNT(*) AS count FROM achievement_global_rates WHERE snapshot_id=? AND source='global_api'",
   ).get(id)!.count);
-  const save = db.prepare(
-    "INSERT INTO achievement_global_rates(snapshot_id,appid,observed_at,percentages,reason,source) VALUES (?,?,?,?,?,'global_api')",
-  );
   for (const row of eligible.slice(0, Math.max(remaining, 0))) {
     try {
       const rates = await steam.globalAchievementRates(Number(row.appid));
-      save.run(id, row.appid, now(), JSON.stringify(rates), null);
+      transaction(db, () => storeRates(db, id, Number(row.appid), now(), 'global_api', rates, null));
     } catch (error) {
       const reason = failure(error);
-      save.run(id, row.appid, now(), null, reason);
+      transaction(db, () => storeRates(db, id, Number(row.appid), now(), 'global_api', null, reason));
       if (['rate_limited', 'service_unavailable', 'http_401', 'http_403'].includes(reason)) break;
     }
   }

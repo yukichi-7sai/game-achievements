@@ -44,6 +44,7 @@ function setup() {
           unlocked: ordinary ? 2 : 1,
           hardcore: mastered ? 1 : 0,
           highest_award: mastered ? 'mastered' : cleared ? 'beaten-hardcore' : null,
+          last_unlock_at: null,
           award_at: mastered ? '2026-04-06T23:00:00Z' : cleared ? '2026-04-03T23:00:00Z' : null,
         },
       ];
@@ -55,6 +56,7 @@ function setup() {
           game_id: 8,
           title: 'Example',
           console: 'Test console',
+          console_id: 1,
           last_played_at: ordinary ? '2026-04-02T19:00:00Z' : '2026-03-31T10:00:00Z',
         },
       ];
@@ -62,27 +64,28 @@ function setup() {
     want: async () => [],
     awards: async () => ({
       items: cleared
-        ? [{ data: 8, title: 'Example', extra: 1, type: 'Game Beaten', earned_at: '2026-04-03T23:00:00Z' }]
+        ? [{ data: 8, title: 'Example', console: 'Test console', extra: 1, type: 'Game Beaten', earned_at: '2026-04-03T23:00:00Z' }]
         : [],
       total: cleared ? 1 : 0,
-      hidden: 0,
+      hidden: 0, mastered: 0, completed: 0, beaten_hardcore: cleared ? 1 : 0, beaten_casual: 0, event: 0, site: 0,
     }),
     detail: async () => {
       details++;
       return {
         game_id: 8,
+        title: 'Example',
         parent_game_id: null,
         play_seconds: ordinary ? 300 : 200,
         achievements: [
           {
             achievement_id: 4,
-            title: 'First',
+            title: 'First', description: 'First step', points: 5, type: null,
             unlocked_at: '2026-03-31T21:00:00Z',
             hardcore_at: mastered ? '2026-04-06T23:00:00Z' : null,
           },
           {
             achievement_id: 5,
-            title: 'Next',
+            title: 'Next', description: 'Next step', points: 10, type: 'progression',
             unlocked_at: ordinary ? '2026-04-02T19:00:00Z' : null,
             hardcore_at: null,
           },
@@ -95,7 +98,7 @@ function setup() {
       return {leaderboards_available: boardAvailability, items: boardAvailability !== false && hasEntries ? [
         {
           board_id: 9,
-          title: 'Fast',
+          title: 'Fast', description: 'Finish quickly', format: 'TIME', lower_is_better: true, entry_updated_at: '2026-04-03T23:00:00Z',
           rank: cleared ? 1 : 3,
           score: cleared ? 60 : 80,
           formatted_score: cleared ? '1:00' : '1:20',
@@ -329,7 +332,7 @@ test('legacy zero entries remain unknown and are rechecked; monthly no-board ref
     t.clear();
     t.boardState(false,false);
     const old=await t.run(4);
-    t.db.prepare("UPDATE observations SET payload='[]' WHERE snapshot_id=? AND section='leaderboards'").run(old);
+    t.db.prepare("UPDATE board_observations SET leaderboards_available=NULL, legacy_array=1 WHERE observation_id IN (SELECT id FROM observations WHERE snapshot_id=? AND section='leaderboards')").run(old);
     assert.equal(raDetails(t.db,account,{section:'leaderboard_checks',snapshot_id:old}).items[0].leaderboards_available,null);
     await t.run(5);
     assert.equal(t.checks,2);

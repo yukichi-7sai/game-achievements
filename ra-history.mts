@@ -3,6 +3,8 @@ import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { configDir, dataDir, isPrivateFile, now, transaction, type DB, type Row } from './history.mts';
 
+import { readContents, readMarker, saveContents, type Marker } from './ra-storage.mts';
+
 export const raHistoryPath = resolve(process.env.RA_HISTORY_DB ?? join(dataDir, 'ra-profile.sqlite3'));
 export const raConfigPath = join(configDir, 'retroachievements.json');
 export const raLockPath = join(dataDir, 'ra-collector-lock.sqlite3');
@@ -19,14 +21,21 @@ export function openRA(file = raHistoryPath, readOnly = false) {
   const db = new DatabaseSync(file, { readOnly, timeout: 5000 });
   try {
     db.exec('PRAGMA foreign_keys=ON');
-    if (!readOnly && !db.prepare("SELECT 1 FROM sqlite_master WHERE type='table'").get()) {
-      transaction(db, () => db.exec(readFileSync(new URL('./ra-schema.sql', import.meta.url), 'utf8')));
+    if (!readOnly && !db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table'").get()) {
+      transaction(db, () => {
+        if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table'").get()) {
+          if (Number(db.prepare('PRAGMA application_id').get()!.application_id) !== 0 ||
+              Number(db.prepare('PRAGMA user_version').get()!.user_version) !== 0)
+            throw Error('Unexpected RetroAchievements database');
+          db.exec(readFileSync(new URL('./ra-schema.sql', import.meta.url),'utf8'));
+        }
+      });
     }
-    if (
-      db.prepare('PRAGMA application_id').get()!.application_id !== 1380012098 ||
-      db.prepare('PRAGMA user_version').get()!.user_version !== 1
-    )
+    if (db.prepare('PRAGMA application_id').get()!.application_id !== 1380012098)
       throw Error('Unexpected RetroAchievements database');
+    const version = db.prepare('PRAGMA user_version').get()!.user_version;
+    if (version === 1) throw Error('RetroAchievements v1 database: offline migration required; database was not modified.');
+    if (version !== 2) throw Error('Unexpected RetroAchievements database version');
     if (!readOnly)
       transaction(db, () => db.exec(readFileSync(new URL('./ra-reporting.sql', import.meta.url), 'utf8')));
     return db;
@@ -67,12 +76,12 @@ export type Part = {
   observed_at: string | null;
   source_snapshot_id: number | null;
   data: any;
-  marker: string | null;
+  marker: Marker;
 };
 export function part(db: DB, id: number, section: string, gameId = 0): Part | undefined {
   const row = db
     .prepare(
-      `SELECT p.status,p.reason,o.payload,o.observed_at,o.snapshot_id AS source_snapshot_id,o.marker
+      `SELECT p.status,p.reason,p.observation_id,o.observed_at,o.snapshot_id AS source_snapshot_id
     FROM parts p LEFT JOIN observations o ON o.id=p.observation_id WHERE p.snapshot_id=? AND p.section=? AND p.game_id=?`,
     )
     .get(id, section, gameId);
@@ -82,10 +91,13 @@ export function part(db: DB, id: number, section: string, gameId = 0): Part | un
         reason: row.reason as string | null,
         observed_at: row.observed_at as string | null,
         source_snapshot_id: row.source_snapshot_id as number | null,
-        marker: row.marker as string | null,
-        data: row.payload === null ? null : JSON.parse(String(row.payload)),
+        marker: row.observation_id === null ? null : readMarker(db, Number(row.observation_id), section),
+        data: row.observation_id === null ? null : readContents(db, Number(row.observation_id), section, gameId),
       }
     : undefined;
+}
+export function hasPart(db: DB, id: number, section: string, gid: number) {
+  return Boolean(db.prepare('SELECT 1 FROM parts WHERE snapshot_id=? AND section=? AND game_id=?').get(id,section,gid));
 }
 export function reference(
   db: DB,
@@ -104,16 +116,18 @@ export function observe(
   section: string,
   gameId: number,
   data: any,
-  marker: string | null = null,
+  marker: Marker = null,
   reason: string | null = null,
-) {
+): number {
+  if (!db.isTransaction) return transaction(db, () => observe(db,id,section,gameId,data,marker,reason));
   const oid = Number(
     db
       .prepare(
-        'INSERT INTO observations(snapshot_id,section,game_id,observed_at,marker,payload) VALUES (?,?,?,?,?,?)',
+        'INSERT INTO observations(snapshot_id,section,game_id,observed_at) VALUES (?,?,?,?)',
       )
-      .run(id, section, gameId, now(), marker, JSON.stringify(data)).lastInsertRowid,
+      .run(id, section, gameId, now()).lastInsertRowid,
   );
+  saveContents(db,oid,section,gameId,data,marker);
   reference(db, id, section, gameId, 'fresh', reason, oid);
   return oid;
 }

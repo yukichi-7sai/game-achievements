@@ -1,5 +1,6 @@
+import { storePlayer, storeRates, storeSection } from './steam-storage.mts';
 import { strict as assert } from 'node:assert';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -43,8 +44,8 @@ function fixture(later = false, broken = false) {
       ids.map((appid) => ({
         appid,
         name: 'Game ' + appid,
-        franchises: '[]',
-        tags: '[]',
+        franchises: [],
+        tags: [],
         checked_at: new Date().toISOString(),
         artwork_checked: 1,
         cover_art_url: artworkBase(appid) + '/library_600x900.jpg',
@@ -217,9 +218,11 @@ test('partial unlock counts require shared app and API name; missing evidence di
     await collect(db, fixture(), previous);
     await collect(db, fixture(true, true), today);
     const diff = () => summary(db, account).comparisons!.day.deltas.achievements;
-    db.prepare("UPDATE achievement_games SET user_achievements='[]' WHERE snapshot_id=2 AND appid=1").run();
+    const target = db.prepare('SELECT * FROM achievement_games WHERE snapshot_id=2 AND appid=1').get()!;
+    const rev = storePlayer(db, Number(target.definition_id), {achievements:[],groups:[]});
+    db.prepare('UPDATE achievement_games SET revision=? WHERE snapshot_id=2 AND appid=1').run(rev);
     assert.equal(diff().observed_subset.newly_unlocked, 0);
-    db.prepare("UPDATE achievement_definitions SET achievements=json_set(achievements,'$[0].internal_name','NEW_A','$[1].internal_name','NEW_B') WHERE appid=1 AND schema_hash='3'").run();
+    db.prepare("UPDATE defined_achievements SET internal_name='NEW_'||internal_key WHERE definition_id=?").run(target.definition_id);
     assert.equal(diff().observed_subset, null);
     assert.equal(diff().value, null);
   } finally {
@@ -237,9 +240,14 @@ test('daily SQL playtime uses published same-account JST neighbors and separates
     assert.equal(game(2, 1).increase_minutes, 30);
     assert.equal(game(2, 3).comparison_status, 'added');
     assert.equal(game(2, 3).increase_minutes, null);
-    db.exec("UPDATE games SET minutes=32 WHERE snapshot_id=2 AND appid=1");
+    const replaceMinutes = (minutes: number) => {
+      const row = db.prepare('SELECT * FROM games WHERE snapshot_id=2 AND appid=1').get()!;
+      db.exec('DELETE FROM snapshot_games WHERE snapshot_id=2 AND appid=1');
+      storeSection(db,2,'games',[{...row,minutes}]);
+    };
+    replaceMinutes(32);
     assert.equal(game(2, 1).increase_minutes, 0);
-    db.exec("UPDATE games SET minutes=31 WHERE snapshot_id=2 AND appid=1");
+    replaceMinutes(31);
     assert.equal(game(2, 1).comparison_status, 'counter_decreased');
     assert.equal(game(2, 1).increase_minutes, null);
     db.exec("UPDATE capture_sections SET status='unavailable' WHERE snapshot_id=1 AND section='games'");
@@ -352,7 +360,7 @@ test('a private or incomplete response does not become an empty collection', asy
   }
 });
 
-test('daily artwork links reuse URLs and retain older artwork through refreshes', async () => {
+test('store catalog is latest-only, reuses fresh rows and replaces old artwork across all views', async () => {
   const db = openHistory(':memory:', false, true);
   try {
     await collect(db, fixture(), previous);
@@ -360,11 +368,8 @@ test('daily artwork links reuse URLs and retain older artwork through refreshes'
     cached.catalog = async () => assert.fail('Fresh catalog entries must be reused.');
     cached.logo = async () => assert.fail('Fresh logo checks must be reused.');
     await collect(db, cached, today);
-    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM artwork_urls').get()!.n, 8);
-    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM catalog_artwork').get()!.n, 16);
-    const links = db.prepare("SELECT artwork_id FROM catalog_artwork WHERE appid=1 AND kind='cover' ORDER BY snapshot_id").all();
-    assert.equal(links[0].artwork_id, links[1].artwork_id);
-
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM catalog').get()!.n, 2);
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM catalog_artwork').get()!.n, 8);
     db.exec("UPDATE catalog SET checked_at='2020-01-01T00:00:00.000Z',logo_checked_at='2020-01-01T00:00:00.000Z'");
     const refreshed = fixture();
     const fetchCatalog = refreshed.catalog.bind(refreshed);
@@ -374,94 +379,59 @@ test('daily artwork links reuse URLs and retain older artwork through refreshes'
     refreshed.logo = async () => { throw new SteamError('rate_limited'); };
     await collect(db, refreshed, '2024-03-01T21:00:00.000Z');
     const game = (snapshot_id: number) => details(db, account, { section: 'games', snapshot_id, appid: 1 }).items![0];
-    assert.equal(game(1).cover_art_url, artworkBase(1) + '/library_600x900.jpg');
+    assert.equal(game(1).cover_art_url, artworkBase(1) + '/new_cover.jpg');
     assert.equal(game(3).cover_art_url, artworkBase(1) + '/new_cover.jpg');
     assert.equal(game(3).logo_url, game(2).logo_url);
-    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM artwork_urls').get()!.n, 9);
-    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM catalog_artwork').get()!.n, 24);
+    assert.equal(db.prepare("SELECT 1 FROM catalog_artwork WHERE appid=1 AND url LIKE '%/library_600x900.jpg'").get(), undefined);
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM catalog_artwork').get()!.n, 8);
     assert.deepEqual(details(db, account, { section: 'games', snapshot_id: 3, compare_to: 2 }).items, []);
-    assert.throws(() => db.prepare("INSERT INTO catalog_artwork VALUES (1,999,'logo',1)").run(), /FOREIGN KEY/);
+    assert.throws(() => db.prepare("INSERT INTO catalog_artwork VALUES (999,'logo','example')").run(), /FOREIGN KEY/);
     assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
   } finally {
     db.close();
   }
 });
 
-test('fresh and upgraded Steam databases retain history and omit the retired notes table', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'steam-history-upgrade-'));
+test('legacy and unrecognized databases are refused without any change to their files', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'steam-schema-gate-'));
   try {
-    for (const version of [1, 2, 3, 4]) {
-      const file = join(dir, version + '.sqlite3');
-      const db = openHistory(file, false, true);
-      try {
-        assert.equal(db.prepare("SELECT name FROM sqlite_schema WHERE name='analysis_notes'").get(), undefined);
-        await collect(db, fixture(), previous);
-        db.exec(`CREATE TABLE analysis_notes(snapshot_id INTEGER REFERENCES snapshots, summary TEXT);
-          INSERT INTO analysis_notes VALUES(1,'retired'); PRAGMA user_version=` + version);
-      } finally {
-        db.close();
-      }
-      for (let pass = 0; pass < 2; pass++) {
-        const migrated = openHistory(file, false, true);
-        try {
-          assert.equal(migrated.prepare('PRAGMA user_version').get()!.user_version, 5);
-          assert.equal(migrated.prepare("SELECT name FROM sqlite_schema WHERE name='analysis_notes'").get(), undefined);
-          assert.equal(summary(migrated, account).snapshot_id, 1);
-          assert.equal(details(migrated, account, { section: 'games' }).total, 2);
-          assert.deepEqual(migrated.prepare('PRAGMA foreign_key_check').all(), []);
-        } finally {
-          migrated.close();
-        }
-      }
+    for (const version of [0,1,2,3,4,5,7]) {
+      const file = join(dir,version+'.sqlite3');
+      const db=new DatabaseSync(file);
+      db.exec('CREATE TABLE old_records(id INTEGER PRIMARY KEY); INSERT INTO old_records VALUES(42); PRAGMA user_version='+version);
+      db.close();
+      const bytes=readFileSync(file);
+      assert.throws(() => openHistory(file,false,true), /Unsupported Steam DB schema/);
+      assert.throws(() => openHistory(file,true), /Unsupported Steam DB schema/);
+      assert.deepEqual(readFileSync(file),bytes);
     }
-  } finally {
-    rmSync(dir, { recursive: true });
-  }
+  } finally { rmSync(dir,{recursive:true}); }
 });
 
-test('v3 cover URLs migrate once and retain both old snapshot links', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'steam-artwork-migration-'));
-  const file = join(dir, 'steam.sqlite3');
-  const cover = artworkBase(1) + '/library_600x900.jpg';
+test('repeated observations share immutable states; sparse removal, reset, zero and absent remain distinct', async () => {
+  const db=openHistory(':memory:',false,true);
   try {
-    const old = new DatabaseSync(file);
-    try {
-      old.exec(`
-        CREATE TABLE snapshots (
-          id INTEGER PRIMARY KEY, steamid TEXT, day_jst TEXT, started_at TEXT, finished_at TEXT, status TEXT
-        ) STRICT;
-        CREATE TABLE catalog (
-          snapshot_id INTEGER NOT NULL REFERENCES snapshots, appid INTEGER NOT NULL, name TEXT NOT NULL,
-          franchises TEXT NOT NULL, tags TEXT NOT NULL, checked_at TEXT NOT NULL,
-          cover_art_url TEXT, cover_art_checked INTEGER NOT NULL, PRIMARY KEY(snapshot_id,appid)
-        ) STRICT;
-        PRAGMA user_version=3;
-      `);
-      old.prepare("INSERT INTO snapshots VALUES (?,?,'2024-03-01',?,?,'complete')").run(1, account, previous, previous);
-      old.prepare("INSERT INTO snapshots VALUES (?,?,'2024-03-02',?,?,'complete')").run(2, account, today, today);
-      const insert = old.prepare("INSERT INTO catalog VALUES (?,1,'Game','[]','[]',?,?,1)");
-      insert.run(1, previous, cover);
-      insert.run(2, previous, cover);
-    } finally {
-      old.close();
-    }
-    const db = openHistory(file, false, true);
-    try {
-      assert.equal(db.prepare('PRAGMA user_version').get()!.user_version, 5);
-      const rows = db.prepare('SELECT * FROM catalog_details ORDER BY snapshot_id').all();
-      assert.deepEqual(rows.map((row) => row.cover_art_url), [cover, cover]);
-      assert.deepEqual(rows.map((row) => row.artwork_checked), [0, 0]);
-      assert.deepEqual(rows.map((row) => row.logo_url), [null, null]);
-      assert.equal(db.prepare('SELECT COUNT(*) AS n FROM artwork_urls').get()!.n, 1);
-      assert.equal(db.prepare('SELECT COUNT(*) AS n FROM catalog_artwork').get()!.n, 2);
-      assert.equal(db.prepare("SELECT 1 FROM pragma_table_info('catalog') WHERE name='cover_art_url'").get(), undefined);
-      assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
-    } finally {
-      db.close();
-    }
-  } finally {
-    rmSync(dir, { recursive: true });
-  }
+    await collect(db,fixture(),previous);
+    await collect(db,fixture(),today);
+    for (const table of ['game_states','wishlist_states','player_states','level_states','badge_states'])
+      assert.ok(Number(db.prepare('SELECT count(*) AS n FROM '+table).get()!.n) <= 2, table);
+    assert.equal(db.prepare('SELECT count(*) AS n FROM snapshot_games').get()!.n,4);
+    assert.equal(db.prepare('SELECT count(*) AS n FROM achievement_games').get()!.n,4);
+    const def=Number(db.prepare('SELECT definition_id FROM achievement_games WHERE appid=1 LIMIT 1').get()!.definition_id);
+    const content={achievements:[{internal_key:1,unlocked:false,unlock_time:0},{internal_key:2,unlocked:false,progress_float:0}],groups:[]};
+    const initial=storePlayer(db,def,content);
+    assert.equal(storePlayer(db,def,{...content,achievements:[...content.achievements].reverse()}),initial);
+    assert.notEqual(storePlayer(db,def,{achievements:[],groups:[]}),initial);
+    assert.notEqual(storePlayer(db,def,{...content,achievements:[{internal_key:1,unlocked:false},content.achievements[1]]}),initial);
+    assert.equal(db.prepare('SELECT count(*) AS n FROM player_achievement_values WHERE definition_id=? AND internal_key=2 AND progress_float=0').get(def)!.n,1);
+    storeRates(db,1,42,today,'global_api',{},null);
+    storeRates(db,2,42,today,'global_api',{},null);
+    assert.equal(db.prepare('SELECT count(*) AS n FROM global_rate_sets WHERE appid=42').get()!.n,1);
+    assert.equal(db.prepare('SELECT count(*) AS n FROM achievement_global_rates WHERE appid=42').get()!.n,2);
+    assert.throws(()=>db.prepare("UPDATE achievement_games SET appid=42 WHERE snapshot_id=1 AND appid=1").run(), /FOREIGN KEY/);
+    assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(),[]);
+    assert.equal(db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND (lower(sql) LIKE '%json%' OR lower(sql) LIKE '%payload%')").get(),undefined);
+  } finally {db.close();}
 });
 
 test('logo checks send HEAD without credentials and honor CDN-only backoff', async () => {

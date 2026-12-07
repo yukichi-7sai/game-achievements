@@ -1,3 +1,4 @@
+import { artFields, readCatalog, storeCatalog, storeSection } from './steam-storage.mts';
 import { mkdirSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -29,12 +30,7 @@ export const configCategories = [
 export type Section = (typeof configCategories)[number];
 export type DB = DatabaseSync;
 export type Row = Record<string, any>;
-export const artworkFields = [
-  ['cover', 'cover_art_url'],
-  ['wide_cover', 'wide_cover_art_url'],
-  ['logo', 'logo_url'],
-  ['background', 'background_url'],
-] as const;
+export const artworkFields = artFields;
 export type Health = {
   status: 'ok' | 'partial' | 'unavailable';
   reason: string | null;
@@ -56,55 +52,18 @@ export function openHistory(file = historyPath, readOnly = false, initialize = f
   try {
     db.exec('PRAGMA foreign_keys=ON');
     const version = db.prepare('PRAGMA user_version').get()!.user_version;
-    const schema = () => readFileSync(new URL('./schema.sql', import.meta.url), 'utf8');
-    if (version !== 5) {
-      if (!initialize || readOnly) throw new Error('Unexpected Steam profile DB schema.');
+    if (version !== 6) {
+      const unexpected = (v: unknown) => new Error('Unsupported Steam DB schema v'+v+'. The existing database was not changed. Use a migrated copy or a new data directory.');
+      if (!initialize || readOnly) throw unexpected(version);
       transaction(db, () => {
-        // A concurrent initializer can finish while this connection waits for the lock.
-        const current = Number(db.prepare('PRAGMA user_version').get()!.user_version);
-        if (current === 5) return;
-        if (current === 0 && !db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table'").get()) {
-          db.exec(schema());
-          return;
-        }
-        const hasColumn = (table: string, name: string) =>
-          Boolean(db.prepare('SELECT 1 FROM pragma_table_info(?) WHERE name=?').get(table, name));
-        if (![1, 2, 3, 4].includes(current) || !hasColumn('snapshots', 'steamid'))
-          throw new Error('Unexpected Steam profile DB schema.');
-        db.exec('PRAGMA secure_delete=ON; DROP TABLE IF EXISTS analysis_notes');
-        if (current === 4) {
-          db.exec('PRAGMA user_version=5');
-          return;
-        }
-        const addColumn = (table: string, name: string, definition: string) => {
-          if (!hasColumn(table, name))
-            db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${definition}`);
-        };
-        if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='catalog'").get()) {
-          addColumn('catalog', 'artwork_checked', 'INTEGER NOT NULL DEFAULT 0 CHECK(artwork_checked IN (0,1))');
-          addColumn('catalog', 'logo_checked_at', 'TEXT');
-          db.exec('DROP INDEX IF EXISTS catalog_by_app');
-        }
-        db.exec(schema());
-        addColumn('games', 'playtime_2weeks_minutes', 'INTEGER CHECK(playtime_2weeks_minutes>=0)');
-        if (hasColumn('catalog', 'cover_art_url')) {
-          db.exec(`
-            INSERT INTO artwork_urls(url)
-              SELECT DISTINCT cover_art_url FROM catalog WHERE cover_art_url IS NOT NULL
-              ON CONFLICT(url) DO NOTHING;
-            INSERT INTO catalog_artwork(snapshot_id,appid,kind,artwork_id)
-              SELECT c.snapshot_id,c.appid,'cover',a.id
-              FROM catalog c JOIN artwork_urls a ON a.url=c.cover_art_url
-              WHERE c.cover_art_url IS NOT NULL
-              ON CONFLICT(snapshot_id,appid,kind) DO NOTHING;
-            ALTER TABLE catalog DROP COLUMN cover_art_url;
-          `);
-        }
-        if (hasColumn('catalog', 'cover_art_checked')) db.exec('ALTER TABLE catalog DROP COLUMN cover_art_checked');
+        const current = db.prepare('PRAGMA user_version').get()!.user_version;
+        if (current === 6) return; // Another initializer won the write lock.
+        if (current !== 0 || db.prepare("SELECT 1 FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'").get())
+          throw unexpected(current);
+        db.exec(readFileSync(new URL('./schema.sql', import.meta.url), 'utf8'));
+        db.exec(readFileSync(new URL('./steam-reporting.sql', import.meta.url), 'utf8'));
       });
     }
-    if (initialize && !readOnly)
-      transaction(db, () => db.exec(readFileSync(new URL('./steam-reporting.sql', import.meta.url), 'utf8')));
     return db;
   } catch (error) {
     db.close();
@@ -147,48 +106,16 @@ const tables = {
 } as const;
 export type TableSection = keyof typeof tables;
 export function items(db: DB, id: number, section: TableSection, appid?: number): Row[] {
-  const source = section === 'catalog' ? 'catalog_details' : tables[section];
-  const sql = 'SELECT * FROM ' + source + ' WHERE snapshot_id=?';
+  if (section === 'catalog') return readCatalog(db, appid);
+  const sql = 'SELECT * FROM ' + tables[section] + ' WHERE snapshot_id=?';
   if (appid === undefined) return db.prepare(sql).all(id);
   if (section === 'level') return [];
   return db.prepare(sql + ' AND appid=?').all(id, appid);
 }
-export function putCatalog(db: DB, id: number, rows: Row[]) {
-  putRows(db, id, 'catalog', rows.map(({
-    appid, name, franchises, tags, checked_at, artwork_checked, logo_checked_at,
-  }) => ({ appid, name, franchises, tags, checked_at, artwork_checked, logo_checked_at })));
-  const insertUrl = db.prepare('INSERT INTO artwork_urls(url) VALUES (?) ON CONFLICT(url) DO NOTHING');
-  const findUrl = db.prepare('SELECT id FROM artwork_urls WHERE url=?');
-  const insertLink = db.prepare('INSERT INTO catalog_artwork VALUES (?,?,?,?)');
-  const urls = new Map<string, number>();
-  for (const row of rows) {
-    for (const [kind, field] of artworkFields) {
-      const url = row[field];
-      if (!url) continue;
-      let artworkId = urls.get(url);
-      if (artworkId === undefined) {
-        insertUrl.run(url);
-        artworkId = Number(findUrl.get(url)!.id);
-        urls.set(url, artworkId);
-      }
-      insertLink.run(id, row.appid, kind, artworkId);
-    }
-  }
-}
+export function putCatalog(db: DB, _id: number, rows: Row[]) { storeCatalog(db, rows); }
 export function putRows(db: DB, id: number, section: TableSection, rows: Row[]) {
-  if (!rows.length) return;
-  const columns = Object.keys(rows[0]);
-  // Columns are the fixed fields produced by the local adapters.
-  const insert = db.prepare(
-    'INSERT INTO ' +
-      tables[section] +
-      '(snapshot_id,' +
-      columns.join(',') +
-      ') VALUES (?' +
-      ',?'.repeat(columns.length) +
-      ')',
-  );
-  for (const row of rows) insert.run(id, ...columns.map((k) => row[k]));
+  if (section === 'catalog') storeCatalog(db, rows);
+  else storeSection(db, id, section, rows);
 }
 export function mark(db: DB, id: number, section: Section, health: Health) {
   db.prepare('INSERT OR REPLACE INTO capture_sections VALUES (?,?,?,?,?,?,?)').run(

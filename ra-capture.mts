@@ -4,7 +4,7 @@ import { withCollectorLock } from './capture.mts';
 import { RAApi, RAError, reason } from './ra-api.mts';
 import {
   findAccount,
-  leaderboardData,
+  hasPart,
   observe,
   openRA,
   part,
@@ -15,6 +15,8 @@ import {
   raSnapshot,
   reference,
 } from './ra-history.mts';
+
+import { activityOf, confirmedNoBoards, sameActivity, type Marker } from './ra-storage.mts';
 
 type Source = Pick<RAApi, 'user' | 'profile' | 'siteRank' | 'games' | 'recent' | 'awards' | 'want' | 'detail' | 'boards'>;
 type RunKind = 'baseline' | 'daily';
@@ -71,11 +73,11 @@ export async function collectRA(db: DB, api: Source, alias: string, kind: RunKin
     section: string,
     gid: number,
     get: () => Promise<unknown>,
-    marker: string | null = null,
+    marker: Marker = null,
     why: string | null = null,
     onSaved?: (oid: number) => void,
   ) {
-    if (part(db, id, section, gid)) return;
+    if (hasPart(db, id, section, gid)) return;
     let data;
     try {
       data = await get();
@@ -127,39 +129,30 @@ export async function collectRA(db: DB, api: Source, alias: string, kind: RunKin
     if (!roster.has(gid)) roster.set(gid, { game_id: gid });
   for (const [gid, g] of roster) {
     const saved = prior('game_detail', gid);
-    const marker = JSON.stringify([
-      g.total ?? null,
-      g.unlocked ?? null,
-      g.hardcore ?? null,
-      g.last_unlock_at ?? null,
-      g.last_played_at ?? null,
-      g.highest_award ?? null,
-      g.award_at ?? null,
-    ]);
-    if (!part(db, id, 'game_detail', gid) && (observedRoster.has(gid) || pendingDetails.has(gid))) {
-      if (saved && saved.marker === marker && Date.parse(started) - Date.parse(saved.observed_at) < 30 * 86400000)
+    const marker = activityOf(g);
+    if (!hasPart(db, id, 'game_detail', gid) && (observedRoster.has(gid) || pendingDetails.has(gid))) {
+      if (saved && sameActivity(db, saved.id, marker) && Date.parse(started) - Date.parse(saved.observed_at) < 30 * 86400000)
         reference(db, id, 'game_detail', gid, 'cached', 'activity_unchanged', saved.id);
       else await record('game_detail', gid, () => api.detail(gid), marker);
     }
-    if (part(db, id, 'leaderboards', gid)) continue;
+    if (hasPart(db, id, 'leaderboards', gid)) continue;
     const savedBoard = prior('leaderboards', gid);
-    const savedData = leaderboardData(savedBoard ? JSON.parse(savedBoard.payload) : null);
     if (!eligible.has(gid)) {
       reference(db, id, 'leaderboards', gid, 'cached', 'not_beaten', savedBoard?.id ?? null);
       continue;
     }
     const pending = db
       .prepare("SELECT kind,earned_at FROM leaderboard_events WHERE account=? AND game_id=? AND kind<>'baseline' AND checked_observation IS NULL ORDER BY earned_at,kind")
-      .all(account, gid);
+      .all(account, gid).map(e=>({kind:String(e.kind),earned_at:String(e.earned_at)}));
     // A game confirmed to have no boards is skipped, with a monthly recheck
     // or a new completion milestone so newly created boards are discoverable.
-    const noBoardsFresh = savedData.leaderboards_available === false && savedBoard &&
+    const noBoardsFresh = savedBoard && confirmedNoBoards(db, savedBoard.id) &&
       Date.parse(started) - Date.parse(savedBoard.observed_at) < 30 * 86400000;
     if (!pending.length && noBoardsFresh) {
       reference(db, id, 'leaderboards', gid, 'cached', 'game_has_no_leaderboards', savedBoard.id);
       continue;
     }
-    await record('leaderboards', gid, () => api.boards(gid), JSON.stringify(pending),
+    await record('leaderboards', gid, () => api.boards(gid), pending,
       pending.length ? 'milestone' : 'daily_beaten', (oid) => {
         db.prepare("UPDATE leaderboard_events SET checked_observation=? WHERE account=? AND game_id=? AND kind<>'baseline' AND checked_observation IS NULL").run(oid, account!, gid);
       });

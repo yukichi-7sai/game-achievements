@@ -97,7 +97,7 @@ function load(db: DB, snap: Row, onlyGame?: number) {
         observed_at: source.observed_at,
         source_snapshot_id: source.source_snapshot_id,
       };
-      const events: Row[] = source.marker ? JSON.parse(source.marker) : [];
+      const events: Row[] = Array.isArray(source.marker) ? source.marker : [];
       let attempted: Row[] = [];
       if (source.status === 'fresh') attempted = events;
       else if (source.status === 'unavailable') {

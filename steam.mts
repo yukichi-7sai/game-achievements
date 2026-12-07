@@ -218,8 +218,8 @@ export class Steam {
     return found.map((x) => ({
       appid: x.id,
       name: x.name!,
-      franchises: JSON.stringify((x.basic_info?.franchises ?? []).map((f) => f.name)),
-      tags: JSON.stringify((x.tags ?? []).map((t) => ({ id: t.tagid, name: tags.get(t.tagid) ?? null }))),
+      franchises: (x.basic_info?.franchises ?? []).map((f) => f.name),
+      tags: (x.tags ?? []).map((t) => ({ id: t.tagid, name: tags.get(t.tagid) ?? null })),
       checked_at: time,
       artwork_checked: 1,
       cover_art_url: artworkUrl(x.id, x.assets?.asset_url_format, x.assets?.library_capsule),
